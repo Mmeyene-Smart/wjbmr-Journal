@@ -32,6 +32,42 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
+// Build an HTTP-safe Content-Disposition header value (ASCII fallback + RFC 5987 UTF-8 filename*)
+function buildContentDisposition(dispositionType, rawName) {
+  const safeBase = String(rawName || 'article')
+    .replace(/[\x00-\x1F\x7F]/g, ' ')
+    .replace(/[<>:"/\\|?*]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const dotIndex = safeBase.lastIndexOf('.');
+  const ext = dotIndex >= 0 ? safeBase.slice(dotIndex) : '';
+  const stem = dotIndex >= 0 ? safeBase.slice(0, dotIndex) : safeBase;
+
+  // Map typographic dashes/diacritics to ASCII so Node's setHeader never throws ERR_INVALID_CHAR
+  const asciiStem = stem
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7E]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .substring(0, 100)
+    .replace(/-+$/g, '') || 'article';
+
+  const asciiExt = ext.replace(/[^A-Za-z0-9.]/g, '');
+  const asciiFilename = `${asciiStem}${asciiExt}`;
+
+  const utf8Stem = stem.replace(/\s+/g, '-').substring(0, 100) || 'article';
+  const utf8Filename = `${utf8Stem}${ext}`;
+  const encodedUtf8 = encodeURIComponent(utf8Filename)
+    .replace(/['()*!]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+
+  return `${dispositionType}; filename="${asciiFilename}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
 // Serve uploaded files dynamically from database (or local directory fallback)
 app.use('/uploads', express.static(uploadsDir, { maxAge: '1d' }));
 
@@ -44,7 +80,7 @@ app.get('/uploads/:filename', async (req, res) => {
     const file = await db.getFile(filename);
     if (file) {
       res.setHeader('Content-Type', file.contentType || 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+      res.setHeader('Content-Disposition', buildContentDisposition('inline', filename));
       return res.send(file.data);
     }
 
@@ -63,7 +99,7 @@ app.get('/uploads/:filename', async (req, res) => {
         '.webp': 'image/webp'
       };
       res.setHeader('Content-Type', mimeTypes[ext] || 'application/octet-stream');
-      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+      res.setHeader('Content-Disposition', buildContentDisposition('inline', filename));
       return res.sendFile(diskPath);
     }
 
@@ -170,16 +206,11 @@ app.get('/api/articles/:id/pdf', async (req, res) => {
     const filename = path.basename(article.pdfUrl.replace('/uploads/', ''));
     const pdfPath = path.join(uploadsDir, filename);
 
-    // Build a clean download filename from article title
-    const title = (article.title || 'article')
-      .replace(/[<>:"/\\|?*]/g, '')
-      .replace(/\s+/g, '-')
-      .substring(0, 100);
-    const downloadName = `${title}.pdf`;
+    const contentDisposition = buildContentDisposition('attachment', `${article.title || 'article'}.pdf`);
 
     // Try disk first
     if (fs.existsSync(pdfPath)) {
-      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      res.setHeader('Content-Disposition', contentDisposition);
       res.setHeader('Content-Type', 'application/pdf');
       return res.sendFile(pdfPath);
     }
@@ -187,9 +218,17 @@ app.get('/api/articles/:id/pdf', async (req, res) => {
     // Fallback: database file storage
     const file = await db.getFile(filename);
     if (file) {
-      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      res.setHeader('Content-Disposition', contentDisposition);
       res.setHeader('Content-Type', 'application/pdf');
       return res.send(file.data);
+    }
+
+    // Fallback: public/uploads static directory
+    const publicPath = path.join(__dirname, 'public', 'uploads', filename);
+    if (fs.existsSync(publicPath)) {
+      res.setHeader('Content-Disposition', contentDisposition);
+      res.setHeader('Content-Type', 'application/pdf');
+      return res.sendFile(publicPath);
     }
 
     return res.status(404).json({ error: 'PDF file not found' });
